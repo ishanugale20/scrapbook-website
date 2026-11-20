@@ -1,8 +1,20 @@
+import type { AuthUser } from '../lib/supabase';
+
 interface FooterProps {
+  user: AuthUser | null;
+  authLoading: boolean;
   onOpenLogin: () => void;
+  onOpenFeedback: () => void;
+  onLogout: () => void;
 }
 
-export function Footer({ onOpenLogin }: FooterProps) {
+export function Footer({
+  user,
+  authLoading,
+  onOpenLogin,
+  onOpenFeedback,
+  onLogout,
+}: FooterProps) {
   return (
     <footer className="relative z-[1] bg-black text-white border-t border-white/15 px-5 sm:px-8 md:px-10 py-10 sm:py-12">
       <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-6">
@@ -47,13 +59,34 @@ export function Footer({ onOpenLogin }: FooterProps) {
           <a href="#feedback" className="hover:text-white transition-colors">
             Feedback
           </a>
-          <button
-            type="button"
-            onClick={onOpenLogin}
-            className="underline underline-offset-2 hover:text-white transition-colors cursor-pointer"
-          >
-            Login
-          </button>
+          {authLoading ? (
+            <span className="text-white/45">Checking...</span>
+          ) : user ? (
+            <>
+              <button
+                type="button"
+                onClick={onOpenFeedback}
+                className="underline underline-offset-2 hover:text-white transition-colors cursor-pointer"
+              >
+                {user.fullName}
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="underline underline-offset-2 hover:text-white transition-colors cursor-pointer"
+              >
+                Log out
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              className="underline underline-offset-2 hover:text-white transition-colors cursor-pointer"
+            >
+              Login
+            </button>
+          )}
           <a
             href="mailto:deluludevs07@gmail.com"
             className="underline underline-offset-2 hover:text-white transition-colors"

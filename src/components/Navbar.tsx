@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { AuthUser } from '../lib/supabase';
 
 export type PanelTopic =
   | 'Labs'
@@ -12,7 +13,11 @@ export type PanelTopic =
   | 'See how we operate';
 
 interface NavbarProps {
+  user: AuthUser | null;
+  authLoading: boolean;
   onOpenLogin: () => void;
+  onOpenFeedback: () => void;
+  onLogout: () => Promise<void> | void;
 }
 
 const SECTION_LINKS: Array<{ label: string; href: string }> = [
@@ -27,12 +32,20 @@ const SECTION_LINKS: Array<{ label: string; href: string }> = [
 const HIDE_DELAY_MS = 280;
 const TRIGGER_PADDING_PX = 18;
 
-export function Navbar({ onOpenLogin }: NavbarProps) {
+export function Navbar({
+  user,
+  authLoading,
+  onOpenLogin,
+  onOpenFeedback,
+  onLogout,
+}: NavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [scrolledOut, setScrolledOut] = useState(false);
   const [menuRevealed, setMenuRevealed] = useState(false);
 
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const profileDropdownRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
 
   const clearHideTimer = () => {
@@ -41,6 +54,38 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
       hideTimerRef.current = null;
     }
   };
+
+  useEffect(() => {
+    if (!user) {
+      setProfileMenuOpen(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        profileDropdownRef.current &&
+        !profileDropdownRef.current.contains(event.target as Node)
+      ) {
+        setProfileMenuOpen(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setProfileMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleEscape);
+    };
+  }, [profileMenuOpen]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -74,7 +119,7 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
         event.clientY >= rect.top - TRIGGER_PADDING_PX &&
         event.clientY <= rect.bottom + TRIGGER_PADDING_PX;
 
-      if (insideTriggerZone) {
+      if (insideTriggerZone || profileMenuOpen) {
         clearHideTimer();
         setMenuRevealed(true);
       } else if (menuRevealed && hideTimerRef.current === null) {
@@ -90,10 +135,11 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
       window.removeEventListener('mousemove', handleMouseMove);
       clearHideTimer();
     };
-  }, [scrolledOut, menuRevealed]);
+  }, [scrolledOut, menuRevealed, profileMenuOpen]);
 
   const handleNavClick = (href: string) => {
     setMenuOpen(false);
+    setProfileMenuOpen(false);
     const id = href.replace('#', '');
     const target = document.getElementById(id);
     if (target) {
@@ -103,7 +149,10 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
     }
   };
 
-  const isMenuVisible = !scrolledOut || menuRevealed;
+  const isMenuVisible = !scrolledOut || menuRevealed || profileMenuOpen;
+  const accountStatusLabel = user?.emailConfirmedAt
+    ? 'Verified'
+    : 'Pending verification';
 
   return (
     <>
@@ -136,7 +185,7 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
           </span>
         </a>
 
-        {/* Right: Login + Row-wise Navigation Links below Login (desktop) */}
+        {/* Right: Account / Login + Row-wise Navigation Links below (desktop) */}
         <div
           ref={menuContainerRef}
           onMouseEnter={() => {
@@ -146,7 +195,7 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
             }
           }}
           onMouseLeave={() => {
-            if (scrolledOut) {
+            if (scrolledOut && !profileMenuOpen) {
               clearHideTimer();
               hideTimerRef.current = window.setTimeout(() => {
                 setMenuRevealed(false);
@@ -163,6 +212,7 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
           onBlur={(e) => {
             if (
               scrolledOut &&
+              !profileMenuOpen &&
               !e.currentTarget.contains(e.relatedTarget as Node | null)
             ) {
               clearHideTimer();
@@ -179,9 +229,10 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
               : 'px-2'
           }`}
         >
-          {/* Login Item (stagger index 0) */}
+          {/* Account / Login Item (stagger index 0) */}
           <div
-            className="nav-stagger-item"
+            ref={profileDropdownRef}
+            className="nav-stagger-item relative"
             style={{
               opacity: isMenuVisible ? 1 : 0,
               transform: isMenuVisible ? 'translateY(0px)' : 'translateY(-6px)',
@@ -192,16 +243,105 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
                 : '0ms',
             }}
           >
-            <button
-              type="button"
-              onClick={() => {
-                setMenuOpen(false);
-                onOpenLogin();
-              }}
-              className="nav-item-scale inline-block px-1.5 text-[20px] lg:text-[22px] text-white/95 underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Login
-            </button>
+            {authLoading ? (
+              <span
+                aria-live="polite"
+                className="inline-block px-1.5 text-[16px] lg:text-[18px] text-white/50 whitespace-nowrap select-none"
+              >
+                Checking...
+              </span>
+            ) : user ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setProfileMenuOpen((prev) => !prev)}
+                  aria-expanded={profileMenuOpen}
+                  aria-haspopup="menu"
+                  aria-label={`Account menu for ${user.fullName}`}
+                  className="nav-item-scale inline-flex items-center gap-2 px-1.5 py-0.5 text-[16px] lg:text-[18px] text-white/95 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    className="shrink-0"
+                  >
+                    <circle cx="12" cy="8" r="4" />
+                    <path d="M4 20c1.8-3.6 5-5.5 8-5.5s6.2 1.9 8 5.5" />
+                  </svg>
+                  <span className="max-w-[160px] truncate underline underline-offset-4">
+                    {user.fullName}
+                  </span>
+                </button>
+
+                {profileMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Account details"
+                    className="absolute right-0 top-full mt-2.5 w-64 bg-black/95 border border-white/20 backdrop-blur-md p-4 text-left z-30"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] uppercase tracking-wider text-white/45">
+                        Creator
+                      </p>
+                      <p className="text-[15px] text-white truncate">
+                        {user.fullName}
+                      </p>
+                      <p className="text-[12px] text-white/65 truncate">
+                        {user.email}
+                      </p>
+                    </div>
+
+                    <div className="mt-3 pt-3 border-t border-white/15 flex items-center justify-between gap-3 text-[12px]">
+                      <span className="text-white/50">Account status</span>
+                      <span className="text-white/90">{accountStatusLabel}</span>
+                    </div>
+
+                    <div className="mt-3 pt-3 border-t border-white/15 flex flex-col gap-1.5">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setProfileMenuOpen(false);
+                          onOpenFeedback();
+                        }}
+                        className="w-full text-left text-[13px] text-white/85 hover:text-white py-1 cursor-pointer transition-colors"
+                      >
+                        Coming Soon Feedback
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={async () => {
+                          setProfileMenuOpen(false);
+                          await onLogout();
+                        }}
+                        className="w-full text-left text-[13px] text-white/70 hover:text-white py-1 underline underline-offset-2 cursor-pointer transition-colors"
+                      >
+                        Log out
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenLogin();
+                }}
+                className="nav-item-scale inline-block px-1.5 text-[20px] lg:text-[22px] text-white/95 underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Login
+              </button>
+            )}
           </div>
 
           <nav aria-label="Primary" className="mt-3 flex flex-col items-end gap-2">
@@ -290,17 +430,58 @@ export function Navbar({ onOpenLogin }: NavbarProps) {
             {item.label}
           </a>
         ))}
-        <button
-          type="button"
-          tabIndex={menuOpen ? 0 : -1}
-          onClick={() => {
-            setMenuOpen(false);
-            onOpenLogin();
-          }}
-          className="nav-item-scale text-[28px] font-medium text-white underline underline-offset-4 cursor-pointer"
-        >
-          Login
-        </button>
+
+        {authLoading ? (
+          <span className="text-[20px] text-white/50">Checking...</span>
+        ) : user ? (
+          <div className="pt-2 border-t border-white/20 w-full max-w-xs space-y-3">
+            <div className="space-y-0.5">
+              <p className="text-[18px] font-medium text-white">
+                {user.fullName}
+              </p>
+              <p className="text-[14px] text-white/65 truncate">{user.email}</p>
+              <p className="text-[12px] text-white/50">
+                Status: {accountStatusLabel}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <button
+                type="button"
+                tabIndex={menuOpen ? 0 : -1}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenFeedback();
+                }}
+                className="text-[16px] text-white underline underline-offset-4 cursor-pointer"
+              >
+                Feedback Form
+              </button>
+              <button
+                type="button"
+                tabIndex={menuOpen ? 0 : -1}
+                onClick={async () => {
+                  setMenuOpen(false);
+                  await onLogout();
+                }}
+                className="text-[16px] text-white/75 underline underline-offset-4 cursor-pointer"
+              >
+                Log out
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            tabIndex={menuOpen ? 0 : -1}
+            onClick={() => {
+              setMenuOpen(false);
+              onOpenLogin();
+            }}
+            className="nav-item-scale text-[28px] font-medium text-white underline underline-offset-4 cursor-pointer"
+          >
+            Login
+          </button>
+        )}
       </div>
     </>
   );

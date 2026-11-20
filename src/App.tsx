@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { Session } from '@supabase/supabase-js';
 import { useEffect, useState } from 'react';
 import { AuthModal } from './components/AuthModal';
 import { DemoModal } from './components/DemoModal';
@@ -17,10 +18,11 @@ import { PostLoginFeedbackModal } from './components/PostLoginFeedbackModal';
 import { PricingSection } from './components/PricingSection';
 import { ScrubVideo } from './components/ScrubVideo';
 import {
-  getStoredSession,
-  handleAuthCallbackFromUrl,
+  initializeAuthSession,
+  mapSupabaseUser,
+  signOutUser,
+  subscribeToAuthState,
   type AuthCallbackResult,
-  type AuthSession,
   type PlanOption,
 } from './lib/supabase';
 
@@ -28,27 +30,53 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [postLoginFeedbackOpen, setPostLoginFeedbackOpen] = useState(false);
   const [demoModalOpen, setDemoModalOpen] = useState(false);
-  const [session, setSession] = useState<AuthSession | null>(() =>
-    getStoredSession()
-  );
+  const [session, setSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
   const [callbackNotice, setCallbackNotice] =
     useState<AuthCallbackResult | null>(null);
   const [selectedPlan, setSelectedPlan] = useState<PlanOption>(
     'Standard — $9.99/month'
   );
 
+  const user = mapSupabaseUser(session?.user) ?? null;
+
   useEffect(() => {
     let active = true;
 
-    handleAuthCallbackFromUrl().then((result) => {
-      if (!active || !result.handled) return;
-      setSession(getStoredSession());
-      setCallbackNotice(result);
-      setAuthModalOpen(true);
+    const unsubscribe = subscribeToAuthState((event, nextSession) => {
+      if (!active) return;
+      setSession(nextSession);
+
+      if (event === 'SIGNED_OUT') {
+        setPostLoginFeedbackOpen(false);
+      }
     });
+
+    initializeAuthSession()
+      .then(({ session: initialSession, callbackResult }) => {
+        if (!active) return;
+        setSession(initialSession);
+        setAuthLoading(false);
+
+        if (callbackResult?.handled) {
+          if (callbackResult.ok && initialSession?.user) {
+            setAuthModalOpen(false);
+            setCallbackNotice(null);
+            setPostLoginFeedbackOpen(true);
+          } else {
+            setCallbackNotice(callbackResult);
+            setAuthModalOpen(true);
+          }
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthLoading(false);
+      });
 
     return () => {
       active = false;
+      unsubscribe();
     };
   }, []);
 
@@ -65,25 +93,57 @@ export default function App() {
   };
 
   const handleOpenAuth = () => {
-    setSession(getStoredSession());
+    if (authLoading) return;
+    if (user) {
+      setAuthModalOpen(false);
+      setPostLoginFeedbackOpen(true);
+      return;
+    }
     setAuthModalOpen(true);
   };
 
-  const handleAuthSuccess = () => {
-    setSession(getStoredSession());
+  const handleGetStartedFree = () => {
+    if (authLoading) return;
+    if (user) {
+      setAuthModalOpen(false);
+      setPostLoginFeedbackOpen(true);
+      return;
+    }
+    setAuthModalOpen(true);
+  };
+
+  const handleAuthSuccess = (nextSession?: Session | null) => {
+    if (nextSession) {
+      setSession(nextSession);
+    }
     setAuthModalOpen(false);
     setCallbackNotice(null);
     setPostLoginFeedbackOpen(true);
   };
 
+  const handleLogout = async () => {
+    await signOutUser();
+    setSession(null);
+    setAuthModalOpen(false);
+    setPostLoginFeedbackOpen(false);
+    setCallbackNotice(null);
+  };
+
   return (
     <div id="top" className="relative min-h-screen w-full bg-black text-white">
       <ScrubVideo />
-      <Navbar onOpenLogin={handleOpenAuth} />
+      <Navbar
+        user={user}
+        authLoading={authLoading}
+        onOpenLogin={handleOpenAuth}
+        onOpenFeedback={() => setPostLoginFeedbackOpen(true)}
+        onLogout={handleLogout}
+      />
 
       <main>
         <HeroSection
-          onGetStartedFree={handleOpenAuth}
+          authLoading={authLoading}
+          onGetStartedFree={handleGetStartedFree}
           onWatchDemo={() => setDemoModalOpen(true)}
         />
         <HowItWorksSection
@@ -98,7 +158,13 @@ export default function App() {
         <FeedbackSection />
       </main>
 
-      <Footer onOpenLogin={handleOpenAuth} />
+      <Footer
+        user={user}
+        authLoading={authLoading}
+        onOpenLogin={handleOpenAuth}
+        onOpenFeedback={() => setPostLoginFeedbackOpen(true)}
+        onLogout={handleLogout}
+      />
 
       <AuthModal
         open={authModalOpen}
@@ -107,8 +173,8 @@ export default function App() {
           setCallbackNotice(null);
         }}
         onAuthSuccess={handleAuthSuccess}
-        session={session}
-        onSessionChange={setSession}
+        user={user}
+        onLogout={handleLogout}
         callbackNotice={callbackNotice}
         onClearCallbackNotice={() => setCallbackNotice(null)}
       />

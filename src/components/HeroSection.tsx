@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
 interface HeroSectionProps {
+  authLoading?: boolean;
   onGetStartedFree: () => void;
   onWatchDemo: () => void;
 }
@@ -14,6 +15,7 @@ const BENEFITS = [
 ];
 
 export function HeroSection({
+  authLoading = false,
   onGetStartedFree,
   onWatchDemo,
 }: HeroSectionProps) {
@@ -101,9 +103,11 @@ export function HeroSection({
           <button
             type="button"
             onClick={onGetStartedFree}
-            className="inline-flex items-center justify-center bg-white text-black border border-white rounded-full text-[13px] sm:text-[15px] px-5 py-[0.4em] whitespace-nowrap hover:bg-black hover:text-white transition-colors duration-200 cursor-pointer"
+            disabled={authLoading}
+            aria-busy={authLoading}
+            className="inline-flex items-center justify-center bg-white text-black border border-white rounded-full text-[13px] sm:text-[15px] px-5 py-[0.4em] whitespace-nowrap hover:bg-black hover:text-white transition-colors duration-200 cursor-pointer disabled:opacity-60"
           >
-            Get Started Free
+            {authLoading ? 'Checking Session...' : 'Get Started Free'}
           </button>
 
           <button

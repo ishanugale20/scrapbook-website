@@ -1,3 +1,12 @@
+import {
+  createClient,
+  type AuthChangeEvent,
+  type EmailOtpType,
+  type Session,
+  type SupabaseClient,
+  type User,
+} from '@supabase/supabase-js';
+
 export type PlanOption =
   | 'Creator Partnership — $0 Upfront'
   | 'Standard — $9.99/month'
@@ -28,15 +37,9 @@ export interface AuthPayload {
 export interface AuthUser {
   id: string;
   email: string;
-  fullName?: string;
-  emailConfirmedAt?: string | null;
-}
-
-export interface AuthSession {
-  accessToken: string;
-  refreshToken: string;
-  expiresAt: number;
-  user: AuthUser;
+  fullName: string;
+  hasExplicitName: boolean;
+  emailConfirmedAt: string | null;
 }
 
 export interface SupabaseResult {
@@ -46,6 +49,7 @@ export interface SupabaseResult {
   requiresConfirmation?: boolean;
   emailNotConfirmed?: boolean;
   user?: AuthUser;
+  session?: Session | null;
 }
 
 export interface AuthCallbackResult {
@@ -55,13 +59,22 @@ export interface AuthCallbackResult {
   user?: AuthUser;
 }
 
+export interface AuthInitResult {
+  session: Session | null;
+  callbackResult: AuthCallbackResult | null;
+}
+
 export const AUTH_REDIRECT_URL = 'https://deluludevs.in';
-const SESSION_STORAGE_KEY = 'scrapbook_supabase_session';
+const AUTH_STORAGE_KEY = 'scrapbook_supabase_auth';
+const LEGACY_SESSION_KEY = 'scrapbook_supabase_session';
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as
   | string
   | undefined;
+
+let singletonClient: SupabaseClient | null = null;
+let authInFlight = false;
 
 export function isSupabaseConfigured(): boolean {
   return Boolean(
@@ -72,128 +85,57 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
-function getHeaders(accessToken?: string): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    apikey: SUPABASE_ANON_KEY ?? '',
-  };
-  if (accessToken) {
-    headers.Authorization = `Bearer ${accessToken}`;
-  } else if (SUPABASE_ANON_KEY?.startsWith('eyJ')) {
-    headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
-  }
-  return headers;
-}
-
-function saveSession(session: AuthSession): void {
-  try {
-    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
-  } catch {
-    // Ignore storage quota / privacy mode restrictions
-  }
-}
-
-export function getStoredSession(): AuthSession | null {
-  try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<AuthSession>;
-    if (
-      !parsed ||
-      typeof parsed.accessToken !== 'string' ||
-      !parsed.user?.email
-    ) {
-      return null;
-    }
-    if (
-      typeof parsed.expiresAt === 'number' &&
-      parsed.expiresAt > 0 &&
-      Date.now() > parsed.expiresAt
-    ) {
-      window.localStorage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-    return parsed as AuthSession;
-  } catch {
+/**
+ * Returns the single shared Supabase client instance across the app.
+ */
+export function getSupabaseClient(): SupabaseClient | null {
+  if (!isSupabaseConfigured() || !SUPABASE_URL || !SUPABASE_ANON_KEY) {
     return null;
   }
-}
 
-export function clearStoredSession(): void {
-  try {
-    window.localStorage.removeItem(SESSION_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function signOut(): Promise<void> {
-  const session = getStoredSession();
-  clearStoredSession();
-
-  if (!isSupabaseConfigured() || !session?.accessToken) {
-    return;
-  }
-
-  try {
-    await fetch(`${SUPABASE_URL}/auth/v1/logout`, {
-      method: 'POST',
-      headers: getHeaders(session.accessToken),
+  if (!singletonClient) {
+    singletonClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+        storageKey: AUTH_STORAGE_KEY,
+      },
     });
-  } catch {
-    // Session already cleared locally
   }
+
+  return singletonClient;
 }
 
-interface RawSupabaseUser {
-  id?: string;
-  email?: string;
-  email_confirmed_at?: string | null;
-  confirmed_at?: string | null;
-  user_metadata?: { full_name?: string };
-  identities?: unknown[];
-}
-
-interface RawSupabaseAuthResponse {
-  access_token?: string;
-  refresh_token?: string;
-  expires_in?: number;
-  user?: RawSupabaseUser;
-  id?: string;
-  email?: string;
-  email_confirmed_at?: string | null;
-  confirmed_at?: string | null;
-  user_metadata?: { full_name?: string };
-  identities?: unknown[];
-  error?: string;
-  error_code?: string;
-  error_description?: string;
-  msg?: string;
-  message?: string;
-}
-
-function mapUser(raw?: RawSupabaseUser): AuthUser | undefined {
+export function mapSupabaseUser(raw?: User | null): AuthUser | undefined {
   if (!raw?.id || !raw?.email) return undefined;
+
+  const metaName =
+    typeof raw.user_metadata?.full_name === 'string' &&
+    raw.user_metadata.full_name.trim().length > 0
+      ? raw.user_metadata.full_name.trim()
+      : typeof raw.user_metadata?.name === 'string' &&
+        raw.user_metadata.name.trim().length > 0
+      ? raw.user_metadata.name.trim()
+      : undefined;
+
+  const fallbackHandle = raw.email.split('@')[0] || 'Creator';
+
   return {
     id: raw.id,
     email: raw.email,
-    fullName: raw.user_metadata?.full_name,
+    fullName: metaName ?? fallbackHandle,
+    hasExplicitName: Boolean(metaName),
     emailConfirmedAt: raw.email_confirmed_at ?? raw.confirmed_at ?? null,
   };
 }
 
 function parseSupabaseAuthError(
-  status: number,
-  data: RawSupabaseAuthResponse | null,
+  error: { code?: string; message?: string; status?: number } | null,
   context: 'login' | 'signup' | 'verify' | 'resend'
 ): { message: string; emailNotConfirmed?: boolean } {
-  const code = (data?.error_code ?? data?.error ?? '').toLowerCase();
-  const rawMsg = (
-    data?.error_description ??
-    data?.msg ??
-    data?.message ??
-    ''
-  ).toLowerCase();
+  const code = (error?.code ?? '').toLowerCase();
+  const rawMsg = (error?.message ?? '').toLowerCase();
 
   if (
     code === 'email_not_confirmed' ||
@@ -240,7 +182,7 @@ function parseSupabaseAuthError(
     };
   }
 
-  if (status === 429 || code.includes('rate_limit')) {
+  if (error?.status === 429 || code.includes('rate_limit')) {
     return {
       message: 'Too many requests. Please wait a moment and try again.',
     };
@@ -249,9 +191,7 @@ function parseSupabaseAuthError(
   if (rawMsg.includes('password')) {
     return {
       message:
-        data?.msg ??
-        data?.message ??
-        'Password does not meet security requirements.',
+        error?.message || 'Password does not meet security requirements.',
     };
   }
 
@@ -276,113 +216,274 @@ function parseSupabaseAuthError(
   };
 }
 
-export async function submitEarlyAccess(
-  payload: EarlyAccessPayload
-): Promise<SupabaseResult> {
-  if (!isSupabaseConfigured()) {
-    return {
-      connected: false,
-      ok: false,
-      message:
-        'Form validated. Database is not connected yet — your details have not been saved. Connect Supabase (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) to store early-access signups.',
-    };
-  }
-
+function stripAuthParamsFromUrl(): void {
+  if (typeof window === 'undefined') return;
   try {
-    const response = await fetch(
-      `${SUPABASE_URL}/rest/v1/early_access_signups`,
-      {
-        method: 'POST',
-        headers: {
-          ...getHeaders(),
-          Prefer: 'return=minimal',
-        },
-        body: JSON.stringify({
-          creator_name: payload.creatorName,
-          email: payload.email,
-          platform: payload.platform,
-          preferred_features: payload.preferredFeatures,
-          preferred_plan: payload.preferredPlan,
-          editing_challenge: payload.editingChallenge,
-        }),
-      }
-    );
-
-    if (!response.ok) {
-      return {
-        connected: true,
-        ok: false,
-        message: `Supabase returned status ${response.status}. Please check your table policies and try again.`,
-      };
-    }
-
-    return {
-      connected: true,
-      ok: true,
-      message: 'Early-access request saved to Supabase.',
-    };
+    window.history.replaceState({}, document.title, window.location.pathname);
   } catch {
-    return {
-      connected: true,
-      ok: false,
-      message: 'Network error while reaching Supabase. No data was saved.',
-    };
+    // Ignore history restrictions
   }
 }
 
-export async function submitFeedback(
-  payload: FeedbackPayload
-): Promise<SupabaseResult> {
-  if (!isSupabaseConfigured()) {
+function snapshotUrlAuthParams(): {
+  hasAuthParams: boolean;
+  errorCode: string | null;
+  errorDescription: string | null;
+  accessTokenPresent: boolean;
+  tokenHash: string | null;
+  verifyType: string | null;
+  pkceCode: string | null;
+} {
+  if (typeof window === 'undefined') {
     return {
-      connected: false,
-      ok: false,
-      message:
-        'Feedback validated. Database is not connected yet — your response has not been saved. Connect Supabase (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) to persist creator feedback.',
+      hasAuthParams: false,
+      errorCode: null,
+      errorDescription: null,
+      accessTokenPresent: false,
+      tokenHash: null,
+      verifyType: null,
+      pkceCode: null,
     };
   }
 
-  try {
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/creator_feedback`, {
-      method: 'POST',
-      headers: {
-        ...getHeaders(),
-        Prefer: 'return=minimal',
-      },
-      body: JSON.stringify({
-        rating: payload.rating,
-        category: payload.category,
-        feedback: payload.feedback,
-        feature_suggestion: payload.featureSuggestion,
-      }),
-    });
+  const hashParams = new URLSearchParams(
+    window.location.hash.startsWith('#')
+      ? window.location.hash.slice(1)
+      : window.location.hash
+  );
+  const queryParams = new URLSearchParams(window.location.search);
 
-    if (!response.ok) {
+  const errorCode =
+    hashParams.get('error_code') ??
+    queryParams.get('error_code') ??
+    hashParams.get('error') ??
+    queryParams.get('error');
+  const errorDescription =
+    hashParams.get('error_description') ?? queryParams.get('error_description');
+  const accessTokenPresent = Boolean(hashParams.get('access_token'));
+  const tokenHash = queryParams.get('token_hash');
+  const verifyType = queryParams.get('type') ?? hashParams.get('type');
+  const pkceCode = queryParams.get('code');
+
+  const hasAuthParams = Boolean(
+    errorCode ||
+      errorDescription ||
+      accessTokenPresent ||
+      tokenHash ||
+      pkceCode
+  );
+
+  return {
+    hasAuthParams,
+    errorCode,
+    errorDescription,
+    accessTokenPresent,
+    tokenHash,
+    verifyType,
+    pkceCode,
+  };
+}
+
+/**
+ * Initializes the persisted session from Supabase and resolves any
+ * email verification callback parameters in the URL cleanly.
+ */
+export async function initializeAuthSession(): Promise<AuthInitResult> {
+  const urlSnapshot = snapshotUrlAuthParams();
+  const client = getSupabaseClient();
+
+  if (urlSnapshot.hasAuthParams) {
+    // Clear legacy manual session key if present
+    try {
+      window.localStorage.removeItem(LEGACY_SESSION_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  if (!client) {
+    if (urlSnapshot.hasAuthParams) {
+      stripAuthParamsFromUrl();
       return {
-        connected: true,
+        session: null,
+        callbackResult: {
+          handled: true,
+          ok: false,
+          message: 'Supabase Auth is not configured in this environment.',
+        },
+      };
+    }
+    return { session: null, callbackResult: null };
+  }
+
+  // Case 1: URL contains an auth callback error (e.g., expired confirmation link)
+  if (urlSnapshot.errorCode || urlSnapshot.errorDescription) {
+    stripAuthParamsFromUrl();
+    const parsed = parseSupabaseAuthError(
+      {
+        code: urlSnapshot.errorCode ?? undefined,
+        message: urlSnapshot.errorDescription ?? undefined,
+      },
+      'verify'
+    );
+    const { data } = await client.auth.getSession();
+    return {
+      session: data.session ?? null,
+      callbackResult: {
+        handled: true,
         ok: false,
-        message: `Supabase returned status ${response.status}. Please check your table policies and try again.`,
+        message: parsed.message,
+      },
+    };
+  }
+
+  // Case 2: Token hash confirmation link (?token_hash=...&type=signup|email)
+  if (urlSnapshot.tokenHash && urlSnapshot.verifyType) {
+    try {
+      const { data, error } = await client.auth.verifyOtp({
+        token_hash: urlSnapshot.tokenHash,
+        type: urlSnapshot.verifyType as EmailOtpType,
+      });
+      stripAuthParamsFromUrl();
+
+      if (error) {
+        const parsed = parseSupabaseAuthError(error, 'verify');
+        const current = await client.auth.getSession();
+        return {
+          session: current.data.session ?? null,
+          callbackResult: {
+            handled: true,
+            ok: false,
+            message: parsed.message,
+          },
+        };
+      }
+
+      const activeSession = data.session ?? (await client.auth.getSession()).data.session ?? null;
+      const mappedUser = mapSupabaseUser(data.user ?? activeSession?.user);
+
+      if (activeSession && mappedUser) {
+        return {
+          session: activeSession,
+          callbackResult: {
+            handled: true,
+            ok: true,
+            user: mappedUser,
+            message: `Email verified for ${mappedUser.email}. Your session is now active.`,
+          },
+        };
+      }
+
+      return {
+        session: activeSession,
+        callbackResult: {
+          handled: true,
+          ok: false,
+          message: 'Email confirmed. Please log in with your email and password.',
+        },
+      };
+    } catch {
+      stripAuthParamsFromUrl();
+      return {
+        session: null,
+        callbackResult: {
+          handled: true,
+          ok: false,
+          message: 'Network error while verifying your email link.',
+        },
+      };
+    }
+  }
+
+  // Case 3: Standard startup or implicit/PKCE redirect handled by detectSessionInUrl
+  const { data, error } = await client.auth.getSession();
+
+  if (urlSnapshot.hasAuthParams) {
+    stripAuthParamsFromUrl();
+  }
+
+  if (error) {
+    return {
+      session: null,
+      callbackResult: urlSnapshot.hasAuthParams
+        ? {
+            handled: true,
+            ok: false,
+            message: parseSupabaseAuthError(error, 'verify').message,
+          }
+        : null,
+    };
+  }
+
+  const activeSession = data.session ?? null;
+  const mappedUser = mapSupabaseUser(activeSession?.user);
+
+  if (urlSnapshot.accessTokenPresent || urlSnapshot.pkceCode) {
+    if (activeSession && mappedUser) {
+      return {
+        session: activeSession,
+        callbackResult: {
+          handled: true,
+          ok: true,
+          user: mappedUser,
+          message: `Email verified for ${mappedUser.email}. Your session is now active.`,
+        },
       };
     }
 
     return {
-      connected: true,
-      ok: true,
-      message: 'Feedback saved to Supabase.',
+      session: null,
+      callbackResult: {
+        handled: true,
+        ok: false,
+        message:
+          'Verification processed. Please log in with your email and password to continue.',
+      },
     };
+  }
+
+  return { session: activeSession, callbackResult: null };
+}
+
+export function subscribeToAuthState(
+  callback: (event: AuthChangeEvent, session: Session | null) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const {
+    data: { subscription },
+  } = client.auth.onAuthStateChange((event, session) => {
+    callback(event, session);
+  });
+
+  return () => {
+    subscription.unsubscribe();
+  };
+}
+
+export async function signOutUser(): Promise<void> {
+  try {
+    window.localStorage.removeItem(LEGACY_SESSION_KEY);
   } catch {
-    return {
-      connected: true,
-      ok: false,
-      message: 'Network error while reaching Supabase. No data was saved.',
-    };
+    // Ignore storage errors
+  }
+
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  try {
+    await client.auth.signOut();
+  } catch {
+    // Ignore transient sign-out network errors; local storage is cleared
   }
 }
 
 export async function signInWithEmail(
   payload: AuthPayload
 ): Promise<SupabaseResult> {
-  if (!isSupabaseConfigured()) {
+  const client = getSupabaseClient();
+  if (!client) {
     return {
       connected: false,
       ok: false,
@@ -391,25 +492,23 @@ export async function signInWithEmail(
     };
   }
 
+  if (authInFlight) {
+    return {
+      connected: true,
+      ok: false,
+      message: 'Authentication check already in progress. Please wait.',
+    };
+  }
+
+  authInFlight = true;
   try {
-    const response = await fetch(
-      `${SUPABASE_URL}/auth/v1/token?grant_type=password`,
-      {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({
-          email: payload.email,
-          password: payload.password,
-        }),
-      }
-    );
+    const { data, error } = await client.auth.signInWithPassword({
+      email: payload.email,
+      password: payload.password,
+    });
 
-    const data = (await response
-      .json()
-      .catch(() => null)) as RawSupabaseAuthResponse | null;
-
-    if (!response.ok || !data?.access_token) {
-      const parsed = parseSupabaseAuthError(response.status, data, 'login');
+    if (error || !data.session || !data.user) {
+      const parsed = parseSupabaseAuthError(error, 'login');
       return {
         connected: true,
         ok: false,
@@ -418,7 +517,7 @@ export async function signInWithEmail(
       };
     }
 
-    const user = mapUser(data.user);
+    const user = mapSupabaseUser(data.user);
     if (!user) {
       return {
         connected: true,
@@ -427,18 +526,11 @@ export async function signInWithEmail(
       };
     }
 
-    const expiresInMs = (data.expires_in ?? 3600) * 1000;
-    saveSession({
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token ?? '',
-      expiresAt: Date.now() + expiresInMs,
-      user,
-    });
-
     return {
       connected: true,
       ok: true,
       user,
+      session: data.session,
       message: `Signed in as ${user.email}.`,
     };
   } catch {
@@ -447,13 +539,16 @@ export async function signInWithEmail(
       ok: false,
       message: 'Network error while reaching Supabase Auth.',
     };
+  } finally {
+    authInFlight = false;
   }
 }
 
 export async function signUpWithEmail(
   payload: AuthPayload
 ): Promise<SupabaseResult> {
-  if (!isSupabaseConfigured()) {
+  const client = getSupabaseClient();
+  if (!client) {
     return {
       connected: false,
       ok: false,
@@ -462,27 +557,27 @@ export async function signUpWithEmail(
     };
   }
 
-  try {
-    const signupUrl = `${SUPABASE_URL}/auth/v1/signup?redirect_to=${encodeURIComponent(
-      AUTH_REDIRECT_URL
-    )}`;
+  if (authInFlight) {
+    return {
+      connected: true,
+      ok: false,
+      message: 'Signup request already in progress. Please wait.',
+    };
+  }
 
-    const response = await fetch(signupUrl, {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({
-        email: payload.email,
-        password: payload.password,
+  authInFlight = true;
+  try {
+    const { data, error } = await client.auth.signUp({
+      email: payload.email,
+      password: payload.password,
+      options: {
+        emailRedirectTo: AUTH_REDIRECT_URL,
         data: payload.fullName ? { full_name: payload.fullName } : undefined,
-      }),
+      },
     });
 
-    const data = (await response
-      .json()
-      .catch(() => null)) as RawSupabaseAuthResponse | null;
-
-    if (!response.ok) {
-      const parsed = parseSupabaseAuthError(response.status, data, 'signup');
+    if (error) {
+      const parsed = parseSupabaseAuthError(error, 'signup');
       return {
         connected: true,
         ok: false,
@@ -491,8 +586,7 @@ export async function signUpWithEmail(
     }
 
     // Supabase returns empty identities when email is already registered under confirmation
-    const identities = data?.user?.identities ?? data?.identities;
-    if (Array.isArray(identities) && identities.length === 0) {
+    if (Array.isArray(data.user?.identities) && data.user.identities.length === 0) {
       return {
         connected: true,
         ok: false,
@@ -501,20 +595,14 @@ export async function signUpWithEmail(
       };
     }
 
-    // If autoconfirm is enabled and a session token was returned immediately
-    if (data?.access_token && data?.user) {
-      const user = mapUser(data.user);
+    if (data.session && data.user) {
+      const user = mapSupabaseUser(data.user);
       if (user) {
-        saveSession({
-          accessToken: data.access_token,
-          refreshToken: data.refresh_token ?? '',
-          expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-          user,
-        });
         return {
           connected: true,
           ok: true,
           user,
+          session: data.session,
           message: `Account created and signed in as ${user.email}.`,
         };
       }
@@ -532,13 +620,16 @@ export async function signUpWithEmail(
       ok: false,
       message: 'Network error while reaching Supabase Auth.',
     };
+  } finally {
+    authInFlight = false;
   }
 }
 
 export async function resendConfirmationEmail(
   email: string
 ): Promise<SupabaseResult> {
-  if (!isSupabaseConfigured()) {
+  const client = getSupabaseClient();
+  if (!client) {
     return {
       connected: false,
       ok: false,
@@ -547,25 +638,16 @@ export async function resendConfirmationEmail(
   }
 
   try {
-    const resendUrl = `${SUPABASE_URL}/auth/v1/resend?redirect_to=${encodeURIComponent(
-      AUTH_REDIRECT_URL
-    )}`;
-
-    const response = await fetch(resendUrl, {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({
-        type: 'signup',
-        email,
-      }),
+    const { error } = await client.auth.resend({
+      type: 'signup',
+      email,
+      options: {
+        emailRedirectTo: AUTH_REDIRECT_URL,
+      },
     });
 
-    const data = (await response
-      .json()
-      .catch(() => null)) as RawSupabaseAuthResponse | null;
-
-    if (!response.ok) {
-      const parsed = parseSupabaseAuthError(response.status, data, 'resend');
+    if (error) {
+      const parsed = parseSupabaseAuthError(error, 'resend');
       return {
         connected: true,
         ok: false,
@@ -588,190 +670,92 @@ export async function resendConfirmationEmail(
   }
 }
 
-function stripAuthParamsFromUrl(): void {
+export async function submitEarlyAccess(
+  payload: EarlyAccessPayload
+): Promise<SupabaseResult> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      connected: false,
+      ok: false,
+      message:
+        'Form validated. Database is not connected yet — your details have not been saved. Connect Supabase (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) to store early-access signups.',
+    };
+  }
+
   try {
-    window.history.replaceState({}, document.title, window.location.pathname);
+    // Insert without .select() so Prefer: return=minimal is used (no SELECT RLS needed)
+    const { error, status } = await client.from('early_access_signups').insert({
+      creator_name: payload.creatorName,
+      email: payload.email,
+      platform: payload.platform,
+      preferred_features: payload.preferredFeatures,
+      preferred_plan: payload.preferredPlan,
+      editing_challenge: payload.editingChallenge,
+    });
+
+    if (error) {
+      return {
+        connected: true,
+        ok: false,
+        message: `Supabase returned status ${status}. Please check your table policies and try again.`,
+      };
+    }
+
+    return {
+      connected: true,
+      ok: true,
+      message: 'Early-access request saved to Supabase.',
+    };
   } catch {
-    // Ignore history restrictions
+    return {
+      connected: true,
+      ok: false,
+      message: 'Network error while reaching Supabase. No data was saved.',
+    };
   }
 }
 
-export async function handleAuthCallbackFromUrl(): Promise<AuthCallbackResult> {
-  if (typeof window === 'undefined') {
-    return { handled: false, ok: false, message: '' };
-  }
-
-  const hashParams = new URLSearchParams(
-    window.location.hash.startsWith('#')
-      ? window.location.hash.slice(1)
-      : window.location.hash
-  );
-  const queryParams = new URLSearchParams(window.location.search);
-
-  const errorCode =
-    hashParams.get('error_code') ??
-    queryParams.get('error_code') ??
-    hashParams.get('error') ??
-    queryParams.get('error');
-  const errorDescription =
-    hashParams.get('error_description') ?? queryParams.get('error_description');
-
-  const accessToken = hashParams.get('access_token');
-  const refreshToken = hashParams.get('refresh_token') ?? '';
-  const expiresIn = Number(hashParams.get('expires_in') ?? '3600');
-  const tokenHash = queryParams.get('token_hash');
-  const verifyType = queryParams.get('type') ?? hashParams.get('type');
-  const pkceCode = queryParams.get('code');
-
-  const hasAuthParams = Boolean(
-    errorCode || errorDescription || accessToken || tokenHash || pkceCode
-  );
-
-  if (!hasAuthParams) {
-    return { handled: false, ok: false, message: '' };
-  }
-
-  // Always strip tokens/codes/errors from the address bar immediately
-  stripAuthParamsFromUrl();
-
-  if (errorCode || errorDescription) {
-    const parsed = parseSupabaseAuthError(
-      400,
-      {
-        error_code: errorCode ?? undefined,
-        error_description: errorDescription ?? undefined,
-      },
-      'verify'
-    );
+export async function submitFeedback(
+  payload: FeedbackPayload
+): Promise<SupabaseResult> {
+  const client = getSupabaseClient();
+  if (!client) {
     return {
-      handled: true,
+      connected: false,
       ok: false,
-      message: parsed.message,
+      message:
+        'Feedback validated. Database is not connected yet — your response has not been saved. Connect Supabase (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) to persist creator feedback.',
     };
   }
 
-  if (!isSupabaseConfigured()) {
+  try {
+    // Insert without .select() so Prefer: return=minimal is used (no SELECT RLS needed)
+    const { error, status } = await client.from('creator_feedback').insert({
+      rating: payload.rating,
+      category: payload.category,
+      feedback: payload.feedback,
+      feature_suggestion: payload.featureSuggestion,
+    });
+
+    if (error) {
+      return {
+        connected: true,
+        ok: false,
+        message: `Supabase returned status ${status}. Please check your table policies and try again.`,
+      };
+    }
+
     return {
-      handled: true,
+      connected: true,
+      ok: true,
+      message: 'Feedback saved to Supabase.',
+    };
+  } catch {
+    return {
+      connected: true,
       ok: false,
-      message: 'Supabase Auth is not configured in this environment.',
+      message: 'Network error while reaching Supabase. No data was saved.',
     };
   }
-
-  // Case 1: Implicit redirect hash with access_token from Supabase email confirmation
-  if (accessToken) {
-    try {
-      const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-        method: 'GET',
-        headers: getHeaders(accessToken),
-      });
-
-      const data = (await response
-        .json()
-        .catch(() => null)) as RawSupabaseUser | null;
-
-      if (!response.ok || !data?.id || !data?.email) {
-        return {
-          handled: true,
-          ok: false,
-          message:
-            'This verification link has expired or is invalid. Please log in or sign up again.',
-        };
-      }
-
-      const user = mapUser(data);
-      if (!user) {
-        return {
-          handled: true,
-          ok: false,
-          message: 'Could not verify account details from confirmation link.',
-        };
-      }
-
-      saveSession({
-        accessToken,
-        refreshToken,
-        expiresAt:
-          Date.now() + (Number.isFinite(expiresIn) ? expiresIn : 3600) * 1000,
-        user,
-      });
-
-      return {
-        handled: true,
-        ok: true,
-        user,
-        message: `Email verified for ${user.email}. Your session is now active.`,
-      };
-    } catch {
-      return {
-        handled: true,
-        ok: false,
-        message: 'Network error while verifying your confirmation link.',
-      };
-    }
-  }
-
-  // Case 2: Token hash verification link (?token_hash=...&type=signup|email)
-  if (tokenHash && verifyType) {
-    try {
-      const response = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({
-          type: verifyType,
-          token_hash: tokenHash,
-        }),
-      });
-
-      const data = (await response
-        .json()
-        .catch(() => null)) as RawSupabaseAuthResponse | null;
-
-      if (!response.ok || !data?.access_token) {
-        const parsed = parseSupabaseAuthError(response.status, data, 'verify');
-        return {
-          handled: true,
-          ok: false,
-          message: parsed.message,
-        };
-      }
-
-      const user = mapUser(data.user);
-      if (!user) {
-        return {
-          handled: true,
-          ok: false,
-          message: 'Email confirmed. Please log in with your email and password.',
-        };
-      }
-
-      saveSession({
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token ?? '',
-        expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-        user,
-      });
-
-      return {
-        handled: true,
-        ok: true,
-        user,
-        message: `Email verified for ${user.email}. Your session is now active.`,
-      };
-    } catch {
-      return {
-        handled: true,
-        ok: false,
-        message: 'Network error while verifying your email link.',
-      };
-    }
-  }
-
-  // Case 3: PKCE code without client verifier — guide verified user to log in
-  return {
-    handled: true,
-    ok: false,
-    message:
-      'Verification processed. Please log in with your email and password to continue.',
-  };
 }

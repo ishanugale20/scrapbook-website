@@ -1,21 +1,21 @@
+import type { Session } from '@supabase/supabase-js';
 import { FormEvent, useEffect, useState } from 'react';
 import {
   isSupabaseConfigured,
   resendConfirmationEmail,
   signInWithEmail,
-  signOut,
   signUpWithEmail,
   type AuthCallbackResult,
-  type AuthSession,
+  type AuthUser,
   type SupabaseResult,
 } from '../lib/supabase';
 
 interface AuthModalProps {
   open: boolean;
   onClose: () => void;
-  onAuthSuccess?: () => void;
-  session: AuthSession | null;
-  onSessionChange: (session: AuthSession | null) => void;
+  onAuthSuccess?: (session?: Session | null) => void;
+  user: AuthUser | null;
+  onLogout: () => Promise<void>;
   callbackNotice: AuthCallbackResult | null;
   onClearCallbackNotice: () => void;
 }
@@ -26,8 +26,8 @@ export function AuthModal({
   open,
   onClose,
   onAuthSuccess,
-  session,
-  onSessionChange,
+  user,
+  onLogout,
   callbackNotice,
   onClearCallbackNotice,
 }: AuthModalProps) {
@@ -66,6 +66,8 @@ export function AuthModal({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+
     setResult(null);
     onClearCallbackNotice();
 
@@ -98,11 +100,12 @@ export function AuthModal({
     setResult(response);
 
     if (response.ok && !response.requiresConfirmation) {
-      onAuthSuccess?.();
+      onAuthSuccess?.(response.session);
     }
   };
 
   const handleResend = async () => {
+    if (resending) return;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       setError('Enter your email address above first.');
       return;
@@ -115,8 +118,7 @@ export function AuthModal({
   };
 
   const handleSignOut = async () => {
-    await signOut();
-    onSessionChange(null);
+    await onLogout();
     onClearCallbackNotice();
     setResult(null);
   };
@@ -145,7 +147,7 @@ export function AuthModal({
               className="text-[24px] sm:text-[28px] tracking-tight text-white"
               style={{ fontFamily: 'var(--font-heading)' }}
             >
-              {session
+              {user
                 ? 'Signed in'
                 : mode === 'login'
                 ? 'Log in'
@@ -171,16 +173,12 @@ export function AuthModal({
           </div>
         )}
 
-        {session ? (
+        {user ? (
           <div className="space-y-5">
             <div className="border border-white/20 bg-neutral-950 p-4 space-y-1">
               <p className="text-[12px] text-white/50">Active account</p>
-              <p className="text-[15px] text-white">{session.user.email}</p>
-              {session.user.fullName && (
-                <p className="text-[13px] text-white/65">
-                  {session.user.fullName}
-                </p>
-              )}
+              <p className="text-[15px] text-white">{user.fullName}</p>
+              <p className="text-[13px] text-white/65">{user.email}</p>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -189,7 +187,7 @@ export function AuthModal({
                 onClick={handleSignOut}
                 className="inline-flex items-center justify-center text-white/75 border border-white/25 rounded-full text-[14px] px-4 py-2 hover:border-white hover:text-white transition-colors cursor-pointer"
               >
-                Sign out
+                Log out
               </button>
               <button
                 type="button"
